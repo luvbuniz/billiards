@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Gravity Billiards</title>
+<style>
+  :root {
+    --bg: #0b0f1a;
+    --panel: #131a2b;
+    --accent: #55e6c1;
+    --text: #e8edf7;
+    --muted: #8a95ad;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: radial-gradient(1200px 800px at 50% -10%, #16203a, var(--bg));
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .wrap {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 18px 16px 40px;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  h1 {
+    font-size: 22px;
+    margin: 0;
+    letter-spacing: 0.5px;
+    font-weight: 700;
+  }
+  h1 span { color: var(--accent); }
+  .hud {
+    display: flex;
+    gap: 18px;
+    align-items: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .hud .stat { font-size: 14px; color: var(--muted); }
+  .hud .stat b { color: var(--text); font-size: 18px; margin-left: 6px; }
+  .stage {
+    position: relative;
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.45), inset 0 0 0 1px rgba(255,255,255,0.05);
+    background: #0a0d16;
+  }
+  canvas { display: block; width: 100%; touch-action: none; }
+  .toolbar {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 14px;
+    align-items: center;
+  }
+  button {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid rgba(255,255,255,0.08);
+    padding: 9px 14px;
+    border-radius: 9px;
+    cursor: pointer;
+    font-size: 14px;
+    transition: background 0.15s, border-color 0.15s, transform 0.05s;
+  }
+  button:hover { background: #1b2338; border-color: rgba(85,230,193,0.4); }
+  button:active { transform: translateY(1px); }
+  button.primary { background: var(--accent); color: #04231d; font-weight: 600; border-color: transparent; }
+  button.primary:hover { background: #6ff0d0; }
+  label.toggle {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 14px; color: var(--muted); cursor: pointer;
+    padding: 8px 4px;
+  }
+  label.toggle input { accent-color: var(--accent); width: 16px; height: 16px; }
+  .hint {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  .hint b { color: var(--text); }
+  .msg {
+    position: absolute;
+    top: 12px; left: 50%;
+    transform: translateX(-50%);
+    background: rgba(11,15,26,0.85);
+    border: 1px solid rgba(85,230,193,0.35);
+    color: var(--text);
+    padding: 8px 16px;
+    border-radius: 999px;
+    font-size: 14px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.3s;
+    backdrop-filter: blur(4px);
+  }
+  .msg.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Gravity <span>Billiards</span></h1>
+    <div class="hud">
+      <div class="stat">Score<b id="score">0</b></div>
+      <div class="stat">Balls<b id="balls">0</b></div>
+      <div class="stat">Shots<b id="shots">0</b></div>
+    </div>
+  </header>
+
+  <div class="stage">
+    <canvas id="c"></canvas>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="toolbar">
+    <button class="primary" id="reset">New Rack</button>
+    <button id="addPlanet">Add Planet</button>
+    <button id="removePlanet">Remove Planet</button>
+    <label class="toggle"><input type="checkbox" id="showField" /> Gravity field</label>
+    <label class="toggle"><input type="checkbox" id="showPredict" checked /> Prediction line</label>
+  </div>
+
+  <p class="hint">
+    <b>Aim:</b> drag from the white cue ball — pull back to set power (arrow shows direction &amp; strength), release to shoot.
+    <b>Planets:</b> drag the glowing orbs to reposition their inverse-square gravity.
+    Pocket the colored balls in the corners to score. The dashed line predicts the cue ball's gravity-bent path.
+  </p>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------- Config ----------
+  const CFG = {
+    logicalW: 900,
+    logicalH: 560,
+    wall: 26,            // cushion thickness (playfield inset)
+    pocketR: 30,         // pocket capture radius
+    ballR: 12,
+    cueColor: "#f4f6fb",
+    friction: 0.992,     // per-step velocity damping
+    minSpeed: 0.04,      // below this a ball is considered stopped
+    restitution: 0.98,   // wall bounce energy retention
+    G: 2600,             // gravitational constant (tuned)
+    softening: 22,       // avoids singularity near planet center
+    maxForce: 0.9,       // clamp per-step accel from a planet
+    predictSteps: 900,   // trajectory prediction length
+    subSteps: 2,         // physics substeps per frame for stability
+  };
+
+  const COLORS = ["#ff5d5d","#ffb03a","#ffe14d","#5dff8a","#4db8ff","#b06bff","#ff6bd5","#7affdd"];
+
+  // ---------- Canvas / DPR ----------
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  let W = CFG.logicalW, H = CFG.logicalH, scale = 1;
+
+  function resize() {
+    const cssW = canvas.clientWidth || CFG.logicalW;
+    scale = cssW / CFG.logicalW;
+    H = CFG.logicalH;
+    W = CFG.logicalW;
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(CFG.logicalH * scale * dpr);
+    canvas.style.height = (CFG.logicalH * scale) + "px";
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+  }
+
+  // ---------- State ----------
+  let balls = [];
+  let planets = [];
+  let cue = null;
+  let score = 0, shots = 0;
+
+  // Interaction
+  let aiming = false;
+  let aimStart = null, aimCur = null;   // in logical coords
+  let draggingPlanet = null, dragOffset = {x:0,y:0};
+
+  const ui = {
+    score: document.getElementById("score"),
+    balls: document.getElementById("balls"),
+    shots: document.getElementById("shots"),
+    showField: document.getElementById("showField"),
+    showPredict: document.getElementById("showPredict"),
+    msg: document.getElementById("msg"),
+  };
+
+  let msgTimer = null;
+  function flash(text) {
+    ui.msg.textContent = text;
+    ui.msg.classList.add("show");
+    clearTimeout(msgTimer);
+    msgTimer = setTimeout(() => ui.msg.classList.remove("show"), 1400);
+  }
+
+  // Pocket centers (4 corners)
+  function pockets() {
+    const m = CFG.wall;
+    return [
+      {x: m, y: m}, {x: W - m, y: m},
+      {x: m, y: H - m}, {x: W - m, y: H - m},
+    ];
+  }
+
+  // ---------- Setup ----------
+  function makeBall(x, y, color, isCue=false) {
+    return { x, y, vx: 0, vy: 0, r: CFG.ballR, color, isCue, alive: true, mass: 1,
+             sunk: false, sinkT: 0 };
+  }
+
+  function rack() {
+    balls = [];
+    // Cue ball on the left third
+    cue = makeBall(W * 0.28, H * 0.5, CFG.cueColor, true);
+    balls.push(cue);
+
+    // Triangle rack of object balls on the right
+    const apexX = W * 0.68, apexY = H * 0.5;
+    const dx = CFG.ballR * 1.9, dy = CFG.ballR * 2.05;
+    let idx = 0;
+    for (let col = 0; col < 5; col++) {
+      for (let row = 0; row <= col; row++) {
+        const x = apexX + col * dx;
+        const y = apexY + (row - col / 2) * dy;
+        balls.push(makeBall(x, y, COLORS[idx % COLORS.length]));
+        idx++;
+      }
+    }
+    shots = 0;
+    score = 0;
+    updateHUD();
+  }
+
+  function defaultPlanets() {
+    planets = [
+      { x: W * 0.5,  y: H * 0.30, r: 18, mass: 1.0, color: "#ffd27a" },
+      { x: W * 0.5,  y: H * 0.72, r: 15, mass: 0.7, color: "#9ad0ff" },
+    ];
+  }
+
+  function updateHUD() {
+    ui.score.textContent = score;
+    ui.balls.textContent = balls.filter(b => !b.isCue && b.alive).length;
+    ui.shots.textContent = shots;
+  }
+
+  // ---------- Physics ----------
+  // Gravitational acceleration at a point (used for balls & prediction)
+  function gravityAt(x, y) {
+    let ax = 0, ay = 0;
+    for (const p of planets) {
+      let dx = p.x - x, dy = p.y - y;
+      let d2 = dx*dx + dy*dy + CFG.softening * CFG.softening;
+      let inv = 1 / Math.sqrt(d2);
+      let f = (CFG.G * p.mass) / d2;              // inverse-square magnitude
+      if (f > CFG.maxForce) f = CFG.maxForce;     // clamp near center
+      ax += f * dx * inv;
+      ay += f * dy * inv;
+    }
+    return { ax, ay };
+  }
+
+  function anyMoving() {
+    for (const b of balls) {
+      if (!b.alive || b.sunk) continue;
+      if (Math.hypot(b.vx, b.vy) > CFG.minSpeed) return true;
+    }
+    return false;
+  }
+
+  // Advance physics one sub-step
+  function stepPhysics(dt) {
+    const m = CFG.wall;
+
+    for (const b of balls) {
+      if (!b.alive || b.sunk) continue;
+      // Gravity acts on balls that are in play (moving). A ball at rest stays
+      // racked until it is struck; once rolling it curves under the planets'
+      // inverse-square pull. This keeps the table playable while still letting
+      // every shot bend through the gravitational field.
+      if (Math.hypot(b.vx, b.vy) <= CFG.minSpeed) continue;
+      const g = gravityAt(b.x, b.y);
+      b.vx += g.ax * dt;
+      b.vy += g.ay * dt;
+    }
+
+    for (const b of balls) {
+      if (!b.alive || b.sunk) continue;
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.vx *= CFG.friction;
+      b.vy *= CFG.friction;
+      if (Math.abs(b.vx) < 1e-4) b.vx = 0;
+      if (Math.abs(b.vy) < 1e-4) b.vy = 0;
+    }
+
+    // Ball-ball elastic collisions
+    for (let i = 0; i < balls.length; i++) {
+      const a = balls[i];
+      if (!a.alive || a.sunk) continue;
+      for (let j = i + 1; j < balls.length; j++) {
+        const b = balls[j];
+        if (!b.alive || b.sunk) continue;
+        let dx = b.x - a.x, dy = b.y - a.y;
+        let dist = Math.hypot(dx, dy);
+        let minD = a.r + b.r;
+        if (dist > 0 && dist < minD) {
+          // Resolve overlap
+          let nx = dx / dist, ny = dy / dist;
+          let overlap = (minD - dist);
+          a.x -= nx * overlap / 2;
+          a.y -= ny * overlap / 2;
+          b.x += nx * overlap / 2;
+          b.y += ny * overlap / 2;
+          // Elastic response (equal mass): swap normal components
+          let va = a.vx * nx + a.vy * ny;
+          let vb = b.vx * nx + b.vy * ny;
+          let diff = vb - va;
+          a.vx += diff * nx; a.vy += diff * ny;
+          b.vx -= diff * nx; b.vy -= diff * ny;
+        }
+      }
+    }
+
+    // Wall collisions
+    for (const b of balls) {
+      if (!b.alive || b.sunk) continue;
+      if (b.x - b.r < m) { b.x = m + b.r; b.vx = Math.abs(b.vx) * CFG.restitution; }
+      if (b.x + b.r > W - m) { b.x = W - m - b.r; b.vx = -Math.abs(b.vx) * CFG.restitution; }
+      if (b.y - b.r < m) { b.y = m + b.r; b.vy = Math.abs(b.vy) * CFG.restitution; }
+      if (b.y + b.r > H - m) { b.y = H - m - b.r; b.vy = -Math.abs(b.vy) * CFG.restitution; }
+    }
+
+    // Pockets
+    const pk = pockets();
+    for (const b of balls) {
+      if (!b.alive || b.sunk) continue;
+      for (const p of pk) {
+        if (Math.hypot(b.x - p.x, b.y - p.y) < CFG.pocketR) {
+          sink(b, p);
+          break;
+        }
+      }
+    }
+  }
+
+  function sink(b, p) {
+    b.sunk = true;
+    b.sinkT = 1;
+    b.px = p.x; b.py = p.y;
+    if (b.isCue) {
+      flash("Scratch! −1");
+      score -= 1;
+      // Respawn cue after a beat
+      setTimeout(() => {
+        b.sunk = false; b.alive = true; b.sinkT = 0;
+        b.x = W * 0.28; b.y = H * 0.5; b.vx = 0; b.vy = 0;
+        updateHUD();
+      }, 500);
+    } else {
+      b.alive = false;
+      score += 1;
+      flash("Pocketed! +1");
+      updateHUD();
+      if (balls.filter(x => !x.isCue && x.alive).length === 0) {
+        setTimeout(() => flash("Rack cleared! 🎉"), 200);
+      }
+    }
+  }
+
+  // ---------- Trajectory prediction ----------
+  // Simulates cue ball forward under gravity + wall bounces (ignores other balls
+  // until first contact, which is where prediction naturally becomes unreliable).
+  function predictPath(px, py, vx, vy) {
+    const pts = [{ x: px, y: py }];
+    const m = CFG.wall;
+    let x = px, y = py, dvx = vx, dvy = vy;
+    const dt = 1; // same timescale as one sub-step
+    const pk = pockets();
+
+    for (let s = 0; s < CFG.predictSteps; s++) {
+      const g = gravityAt(x, y);
+      dvx += g.ax * dt;
+      dvy += g.ay * dt;
+      x += dvx * dt;
+      y += dvy * dt;
+      dvx *= CFG.friction;
+      dvy *= CFG.friction;
+
+      // walls
+      if (x - CFG.ballR < m) { x = m + CFG.ballR; dvx = Math.abs(dvx) * CFG.restitution; }
+      if (x + CFG.ballR > W - m) { x = W - m - CFG.ballR; dvx = -Math.abs(dvx) * CFG.restitution; }
+      if (y - CFG.ballR < m) { y = m + CFG.ballR; dvy = Math.abs(dvy) * CFG.restitution; }
+      if (y + CFG.ballR > H - m) { y = H - m - CFG.ballR; dvy = -Math.abs(dvy) * CFG.restitution; }
+
+      pts.push({ x, y });
+
+      // stop at pocket
+      let done = false;
+      for (const p of pk) {
+        if (Math.hypot(x - p.x, y - p.y) < CFG.pocketR) { done = true; break; }
+      }
+      if (done) break;
+
+      // stop if collides with an object ball (predict up to first contact)
+      for (const b of balls) {
+        if (b === cue || !b.alive || b.sunk) continue;
+        if (Math.hypot(x - b.x, y - b.y) < b.r + CFG.ballR) { done = true; break; }
+      }
+      if (done) break;
+
+      if (Math.hypot(dvx, dvy) < CFG.minSpeed) break;
+    }
+    return pts;
+  }
+
+  // ---------- Rendering ----------
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+
+    // Table felt
+    const m = CFG.wall;
+    ctx.fillStyle = "#0f3d2e";
+    roundRect(0, 0, W, H, 14); ctx.fill();
+    // Playfield
+    const grd = ctx.createRadialGradient(W/2, H/2, 40, W/2, H/2, Math.max(W,H)*0.7);
+    grd.addColorStop(0, "#15694d");
+    grd.addColorStop(1, "#0c4335");
+    ctx.fillStyle = grd;
+    ctx.fillRect(m, m, W - 2*m, H - 2*m);
+
+    // Cushions
+    ctx.strokeStyle = "#083023";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(m, m, W - 2*m, H - 2*m);
+
+    // Gravity field visualization
+    if (ui.showField.checked) drawField();
+
+    // Pockets
+    for (const p of pockets()) {
+      const pg = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, CFG.pocketR);
+      pg.addColorStop(0, "#000");
+      pg.addColorStop(0.7, "#05130d");
+      pg.addColorStop(1, "rgba(5,19,13,0)");
+      ctx.fillStyle = pg;
+      ctx.beginPath(); ctx.arc(p.x, p.y, CFG.pocketR, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = "#000";
+      ctx.beginPath(); ctx.arc(p.x, p.y, CFG.pocketR * 0.55, 0, Math.PI*2); ctx.fill();
+    }
+
+    // Planets
+    for (const p of planets) drawPlanet(p);
+
+    // Balls
+    for (const b of balls) drawBall(b);
+
+    // Prediction + aim arrow
+    if (aiming && aimStart && aimCur && ui.showPredict.checked) drawAim();
+    else if (aiming && aimStart && aimCur) drawArrowOnly();
+  }
+
+  function drawField() {
+    const step = 30;
+    ctx.save();
+    for (let x = CFG.wall + step/2; x < W - CFG.wall; x += step) {
+      for (let y = CFG.wall + step/2; y < H - CFG.wall; y += step) {
+        const g = gravityAt(x, y);
+        const mag = Math.hypot(g.ax, g.ay);
+        if (mag < 1e-4) continue;
+        const len = Math.min(14, mag * 90);
+        const ux = g.ax / mag, uy = g.ay / mag;
+        const alpha = Math.min(0.5, mag * 2.2);
+        ctx.strokeStyle = `rgba(120,220,255,${alpha})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + ux*len, y + uy*len);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawPlanet(p) {
+    // Glow / influence halo
+    const halo = ctx.createRadialGradient(p.x, p.y, p.r*0.4, p.x, p.y, p.r*5);
+    halo.addColorStop(0, hexA(p.color, 0.45));
+    halo.addColorStop(1, hexA(p.color, 0));
+    ctx.fillStyle = halo;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r*5, 0, Math.PI*2); ctx.fill();
+
+    // Body
+    const bg = ctx.createRadialGradient(p.x - p.r*0.3, p.y - p.r*0.3, p.r*0.2, p.x, p.y, p.r);
+    bg.addColorStop(0, "#fff");
+    bg.addColorStop(0.3, p.color);
+    bg.addColorStop(1, shade(p.color, -0.4));
+    ctx.fillStyle = bg;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.6)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  function drawBall(b) {
+    if (!b.alive && !b.sunk) return;
+    if (b.sunk) {
+      // Shrinking sink animation
+      b.sinkT *= 0.82;
+      const r = b.r * b.sinkT;
+      if (r < 0.5) return;
+      ctx.globalAlpha = Math.max(0, b.sinkT);
+      drawBallBody(b.px !== undefined ? b.px : b.x, b.py !== undefined ? b.py : b.y, r, b.color, b.isCue);
+      ctx.globalAlpha = 1;
+      return;
+    }
+    drawBallBody(b.x, b.y, b.r, b.color, b.isCue);
+  }
+
+  function drawBallBody(x, y, r, color, isCue) {
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath(); ctx.ellipse(x, y + r*0.7, r*0.9, r*0.5, 0, 0, Math.PI*2); ctx.fill();
+    // body
+    const g = ctx.createRadialGradient(x - r*0.35, y - r*0.35, r*0.1, x, y, r);
+    g.addColorStop(0, isCue ? "#ffffff" : shade(color, 0.35));
+    g.addColorStop(0.5, color);
+    g.addColorStop(1, shade(color, -0.35));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+    // highlight
+    ctx.fillStyle = "rgba(255,255,255,0.55)";
+    ctx.beginPath(); ctx.arc(x - r*0.32, y - r*0.32, r*0.22, 0, Math.PI*2); ctx.fill();
+  }
+
+  function drawAim() {
+    // Power based on drag distance
+    const dx = aimStart.x - aimCur.x;
+    const dy = aimStart.y - aimCur.y;
+    const power = shotPower(dx, dy);
+    const dist = Math.hypot(dx, dy);
+    if (dist < 2) return;
+    const ux = dx / dist, uy = dy / dist;
+
+    // Prediction path (shoot direction = pull-back vector)
+    const path = predictPath(cue.x, cue.y, ux * power, uy * power);
+    ctx.save();
+    ctx.setLineDash([9, 9]);
+    ctx.lineDashOffset = -(dashPhase);
+    ctx.strokeStyle = "rgba(85,230,193,0.9)";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(path[0].x, path[0].y);
+    for (let i = 1; i < path.length; i++) ctx.lineTo(path[i].x, path[i].y);
+    ctx.stroke();
+    // endpoint marker
+    const end = path[path.length - 1];
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(85,230,193,0.9)";
+    ctx.beginPath(); ctx.arc(end.x, end.y, 4, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    drawArrowOnly();
+  }
+
+  function drawArrowOnly() {
+    const dx = aimStart.x - aimCur.x;
+    const dy = aimStart.y - aimCur.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 2) return;
+    const ux = dx / dist, uy = dy / dist;
+    const len = Math.min(dist, 160);
+    const powerFrac = Math.min(1, dist / 160);
+
+    const tipX = cue.x + ux * (len + cue.r + 8);
+    const tipY = cue.y + uy * (len + cue.r + 8);
+    const baseX = cue.x + ux * (cue.r + 6);
+    const baseY = cue.y + uy * (cue.r + 6);
+
+    // color from green -> red as power grows
+    const col = powerColor(powerFrac);
+    ctx.save();
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(baseX, baseY); ctx.lineTo(tipX, tipY); ctx.stroke();
+    // arrowhead
+    const ah = 12;
+    const ang = Math.atan2(uy, ux);
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - ah*Math.cos(ang - 0.4), tipY - ah*Math.sin(ang - 0.4));
+    ctx.lineTo(tipX - ah*Math.cos(ang + 0.4), tipY - ah*Math.sin(ang + 0.4));
+    ctx.closePath(); ctx.fill();
+
+    // power bar behind cue (opposite direction, shows pull-back)
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = col;
+    ctx.font = "bold 13px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(Math.round(powerFrac * 100) + "%", cue.x - ux*(len*0.5), cue.y - uy*(len*0.5) - 8);
+    ctx.restore();
+  }
+
+  function shotPower(dx, dy) {
+    const dist = Math.min(Math.hypot(dx, dy), 160);
+    return (dist / 160) * 22; // max initial speed
+  }
+
+  // ---------- Helpers ----------
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function hexA(hex, a) {
+    const c = hexToRgb(hex);
+    return `rgba(${c.r},${c.g},${c.b},${a})`;
+  }
+  function hexToRgb(hex) {
+    hex = hex.replace("#","");
+    if (hex.length === 3) hex = hex.split("").map(c=>c+c).join("");
+    const n = parseInt(hex, 16);
+    return { r:(n>>16)&255, g:(n>>8)&255, b:n&255 };
+  }
+  function shade(hex, amt) {
+    const c = hexToRgb(hex);
+    const f = amt < 0 ? 0 : 255;
+    const t = Math.abs(amt);
+    return `rgb(${Math.round(c.r+(f-c.r)*t)},${Math.round(c.g+(f-c.g)*t)},${Math.round(c.b+(f-c.b)*t)})`;
+  }
+  function powerColor(frac) {
+    // green (low) -> yellow -> red (high)
+    const r = Math.round(255 * Math.min(1, frac * 1.6));
+    const g = Math.round(255 * Math.min(1, (1 - frac) * 1.6));
+    return `rgb(${r},${g},80)`;
+  }
+
+  // ---------- Input ----------
+  function toLogical(evt) {
+    const rect = canvas.getBoundingClientRect();
+    const clientX = evt.touches ? evt.touches[0].clientX : evt.clientX;
+    const clientY = evt.touches ? evt.touches[0].clientY : evt.clientY;
+    return {
+      x: (clientX - rect.left) / rect.width * W,
+      y: (clientY - rect.top) / rect.height * H,
+    };
+  }
+
+  function hitPlanet(pt) {
+    for (let i = planets.length - 1; i >= 0; i--) {
+      const p = planets[i];
+      if (Math.hypot(pt.x - p.x, pt.y - p.y) < p.r + 8) return p;
+    }
+    return null;
+  }
+
+  function onDown(evt) {
+    evt.preventDefault();
+    const pt = toLogical(evt);
+
+    // Planet drag has priority
+    const p = hitPlanet(pt);
+    if (p) {
+      draggingPlanet = p;
+      dragOffset.x = p.x - pt.x;
+      dragOffset.y = p.y - pt.y;
+      return;
+    }
+
+    // Only aim if balls are at rest and clicking near cue
+    if (!anyMoving() && cue.alive && !cue.sunk) {
+      if (Math.hypot(pt.x - cue.x, pt.y - cue.y) < cue.r * 3.5) {
+        aiming = true;
+        aimStart = { x: cue.x, y: cue.y };
+        aimCur = pt;
+      }
+    }
+  }
+
+  function onMove(evt) {
+    const pt = toLogical(evt);
+    if (draggingPlanet) {
+      evt.preventDefault();
+      draggingPlanet.x = clamp(pt.x + dragOffset.x, CFG.wall, W - CFG.wall);
+      draggingPlanet.y = clamp(pt.y + dragOffset.y, CFG.wall, H - CFG.wall);
+      return;
+    }
+    if (aiming) {
+      evt.preventDefault();
+      aimCur = pt;
+    }
+  }
+
+  function onUp(evt) {
+    if (draggingPlanet) { draggingPlanet = null; return; }
+    if (!aiming) return;
+    aiming = false;
+    const pt = aimCur || toLogical(evt);
+    const dx = aimStart.x - pt.x;
+    const dy = aimStart.y - pt.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 4) { aimStart = aimCur = null; return; }
+    const ndx = dx / dist, ndy = dy / dist;
+    const power = shotPower(dx, dy);
+    cue.vx = ndx * power;
+    cue.vy = ndy * power;
+    shots++;
+    updateHUD();
+    aimStart = aimCur = null;
+  }
+
+  function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+  canvas.addEventListener("mousedown", onDown);
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+  canvas.addEventListener("touchstart", onDown, { passive: false });
+  canvas.addEventListener("touchmove", onMove, { passive: false });
+  window.addEventListener("touchend", onUp);
+
+  // Buttons
+  document.getElementById("reset").addEventListener("click", () => { rack(); flash("New rack!"); });
+  document.getElementById("addPlanet").addEventListener("click", () => {
+    if (planets.length >= 3) { flash("Max 3 planets"); return; }
+    planets.push({
+      x: W * (0.3 + Math.random()*0.4),
+      y: H * (0.3 + Math.random()*0.4),
+      r: 14 + Math.random()*6,
+      mass: 0.6 + Math.random()*0.6,
+      color: ["#ffd27a","#9ad0ff","#ff9ad0"][planets.length % 3],
+    });
+    flash("Planet added");
+  });
+  document.getElementById("removePlanet").addEventListener("click", () => {
+    if (planets.length <= 1) { flash("Need ≥1 planet"); return; }
+    planets.pop();
+    flash("Planet removed");
+  });
+
+  window.addEventListener("resize", resize);
+
+  // ---------- Main loop ----------
+  let dashPhase = 0;
+  function loop() {
+    // physics substeps
+    for (let s = 0; s < CFG.subSteps; s++) stepPhysics(1 / CFG.subSteps * 1);
+    dashPhase = (dashPhase + 0.9) % 18;
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- Init ----------
+  resize();
+  defaultPlanets();
+  rack();
+  flash("Drag the cue ball to aim");
+  loop();
+})();
+</script>
+</body>
+</html>
